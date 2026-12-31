@@ -67,10 +67,11 @@ fn main() {
         options = options.visible(false);
     }
 
-    // 启动后的后台初始化：确保 adb server 可用并连接自动连接设备
-    host.initialize();
-
     let app = AdbDriveApp::new(host.clone(), rx, startup_launch);
+
+    // 启动后的后台初始化：确保 adb server 可用并连接自动连接设备。
+    // 放在 App 创建之后，避免初始化线程的日志既进快照又进事件队列而重复显示。
+    host.initialize();
     let result = cpui::run(options, app);
 
     win::stop_tray();

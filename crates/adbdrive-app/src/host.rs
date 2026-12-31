@@ -42,6 +42,7 @@ pub struct Host {
     tx: Sender<UiEvent>,
     waker: Mutex<Option<Waker>>,
     shutdown_done: AtomicBool,
+    log_bound: AtomicBool,
 }
 
 impl Host {
@@ -69,16 +70,9 @@ impl Host {
             tx,
             waker: Mutex::new(None),
             shutdown_done: AtomicBool::new(false),
+            log_bound: AtomicBool::new(false),
         });
 
-        {
-            let weak = Arc::downgrade(&host);
-            host.log.add_listener(move |entry| {
-                if let Some(host) = weak.upgrade() {
-                    host.notify(UiEvent::Log(entry.clone()));
-                }
-            });
-        }
         {
             let weak = Arc::downgrade(&host);
             host.manager.set_changed_callback(move || {
@@ -106,6 +100,22 @@ impl Host {
         );
         host.manager.load_from_config();
         host
+    }
+
+    /// 开始把新日志转发给界面事件队列。
+    ///
+    /// 必须在界面用 `AppLog::snapshot()` 灌好初始日志之后再调用：先转发后快照的话，
+    /// 启动阶段产生的同一条日志（快照里有一份 + 事件队列里又有一份）会在界面显示两遍。
+    pub fn bind_log_listener(self: &Arc<Self>) {
+        if self.log_bound.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        self.log.add_listener(move |entry| {
+            if let Some(host) = weak.upgrade() {
+                host.notify(UiEvent::Log(entry.clone()));
+            }
+        });
     }
 
     pub fn set_waker(&self, waker: Waker) {

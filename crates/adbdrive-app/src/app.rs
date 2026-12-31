@@ -186,6 +186,9 @@ impl AdbDriveApp {
         while log.buffer.len() > MAX_LOG_BUFFER {
             log.buffer.pop_front();
         }
+        // 初始日志已从环形缓冲取完，之后才开始把新日志作为事件转发给界面，
+        // 这样启动日志不会「快照一份 + 事件一份」在界面上重复。
+        host.bind_log_listener();
 
         let language = i18n::current();
         Self {
