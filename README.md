@@ -121,7 +121,7 @@ cargo build --workspace
 
 # 发布构建
 cargo build --release -p adbdrive-app
-# 产物: target\release\adbdrive-app.exe（单 exe；dokan2.dll 与 adb.exe 均为运行时依赖，不随包）
+# 产物: target\release\ADBDrive.exe（单 exe；dokan2.dll 与 adb.exe 均为运行时依赖，不随包）
 ```
 
 自测（需要一台可用设备，默认 `127.0.0.1:5555`，本机实测可直接传 USB 序列号）：
