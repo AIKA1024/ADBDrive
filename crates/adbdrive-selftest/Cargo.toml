@@ -1,0 +1,9 @@
+[package]
+name = "adbdrive-selftest"
+version.workspace = true
+edition.workspace = true
+description = "ADB layer and mount smoke tests for ADBDrive"
+
+[dependencies]
+adbdrive-core.workspace = true
+chrono.workspace = true

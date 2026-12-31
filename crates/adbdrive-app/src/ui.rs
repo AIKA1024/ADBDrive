@@ -1,0 +1,1219 @@
+//! 界面绘制（CPUI 立即模式）。
+
+use adbdrive_core::adb::server::describe_state;
+use adbdrive_core::i18n;
+use adbdrive_core::log::{LogEntry, LogLevel};
+use adbdrive_core::mount::DriveLetters;
+use adbdrive_core::session::{DeviceSession, SessionState};
+use cpui::{Align, Color, IconName, Scrollbar, Style, Ui};
+
+use std::sync::Arc;
+
+use crate::app::{AdbDriveApp, Banner, DeviceUi};
+
+const C_HEADER_BG: u32 = 0x17181B;
+const C_GOOD: u32 = 0x4ADE80;
+const C_WARN: u32 = 0xFBBF24;
+const C_BAD: u32 = 0xF87171;
+const C_INFO: u32 = 0x60A5FA;
+const C_MUTED: u32 = 0x6E747D;
+const C_LOG_BG: u32 = 0x141518;
+const C_LOG_TEXT: u32 = 0xC3C8D0;
+const C_BANNER_BG: u32 = 0x33280F;
+const C_BANNER_BORDER: u32 = 0x6B5518;
+const C_BANNER_TEXT: u32 = 0xF0D08A;
+const C_SELECTED: u32 = 0x2B3A4D;
+
+fn status_color(state: SessionState) -> Color {
+    match state {
+        SessionState::Connected | SessionState::Mounted => Color::hex(C_GOOD),
+        SessionState::Connecting => Color::hex(C_INFO),
+        SessionState::Unauthorized => Color::hex(C_WARN),
+        SessionState::Offline | SessionState::Error => Color::hex(C_BAD),
+        _ => Color::hex(C_MUTED),
+    }
+}
+
+fn level_color(level: LogLevel) -> Color {
+    match level {
+        LogLevel::Warn => Color::hex(C_WARN),
+        LogLevel::Error => Color::hex(C_BAD),
+        LogLevel::Debug | LogLevel::Trace => Color::hex(0x7C838D),
+        _ => Color::hex(0x7FB6E8),
+    }
+}
+
+/// 挂在菜单 / 行上的延迟动作：绘制阶段只记录，闭包结束后统一执行，避免借用冲突。
+enum RowAction {
+    ToggleSettings,
+    PickRoot(String),
+    OpenDrive(char),
+    Connect,
+    Mount,
+    Unmount,
+    Disconnect,
+    Remove,
+    SetAutoConnect(bool),
+    SetAutoMount(bool),
+}
+
+impl AdbDriveApp {
+    pub fn draw(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        ui.column().fill().bg(t.background).children(|ui| {
+            self.draw_header(ui);
+            self.draw_status_bar(ui);
+            self.draw_banner(ui);
+            self.draw_main(ui);
+            self.draw_logs(ui);
+            self.draw_footer(ui);
+        });
+    }
+
+    // ===== 顶栏 + 设置 =====
+
+    fn draw_header(&mut self, ui: &mut Ui<'_>) {
+        ui.column().w_fill().bg(Color::hex(C_HEADER_BG)).children(|ui| {
+            ui.row().w_fill().h(38.).px(14.).items_center().gap(8.).children(|ui| {
+                ui.icon(IconName::HardDrive).size(15.).text_color(Color::hex(0xC6CBD3));
+                ui.text("ADBDrive").text_size(12.5).font_semibold().text_color(Color::hex(0xC6CBD3));
+                ui.text("|").text_size(11.).text_color(Color::hex(0x33363C));
+                ui.text(i18n::t("titlebar.subtitle")).text_size(11.5).text_color(Color::hex(C_MUTED));
+                ui.spacer();
+
+                let settings_btn = ui
+                    .button("")
+                    .icon(IconName::Settings)
+                    .ghost()
+                    .small()
+                    .icon_only()
+                    .tooltip(i18n::t("caption.settings"))
+                    .response();
+                self.draw_settings_popover(ui, &settings_btn);
+            });
+            ui.container(Style::row().w_fill().h(1.).bg(Color::hex(0x26282D))).children(|_| {});
+        });
+    }
+
+    fn draw_settings_popover(&mut self, ui: &mut Ui<'_>, anchor: &cpui::Response) {
+        let t = ui.theme();
+        let before_min = self.minimize_to_tray;
+        let before_start = self.start_minimized;
+        let before_run = self.run_at_startup;
+        let lang_before = self.title_language;
+        let mut open_config = false;
+        let mut open_logs = false;
+        let mut new_language: Option<String> = None;
+
+        ui.popover(anchor).w(330.).children(|ui| {
+            ui.column().w_fill().gap(12.).children(|ui| {
+                ui.text(i18n::t("settings.title")).font_semibold().text_size(14.);
+
+                ui.column().w_fill().gap(8.).children(|ui| {
+                    ui.checkbox(&mut self.minimize_to_tray, i18n::t("settings.minimizeToTray"));
+                    ui.checkbox(&mut self.start_minimized, i18n::t("settings.startMinimized"));
+                    ui.checkbox(&mut self.run_at_startup, i18n::t("settings.runAtStartup"));
+                });
+
+                ui.container(Style::row().w_fill().h(1.).bg(t.border)).children(|_| {});
+
+                ui.row().w_fill().items_center().justify_between().children(|ui| {
+                    ui.text(i18n::t("settings.language")).text_sm().muted();
+                    let mut selected = i18n::preference().id().to_string();
+                    let options = vec![
+                        ("system".to_string(), i18n::t("language.system")),
+                        ("zh-Hans".to_string(), i18n::t("language.zh")),
+                        ("en".to_string(), i18n::t("language.en")),
+                    ];
+                    let _ = ui.select(&mut selected, &options).w(150.);
+                    if selected != i18n::preference().id() {
+                        new_language = Some(selected);
+                    }
+                });
+
+                ui.container(Style::row().w_fill().h(1.).bg(t.border)).children(|_| {});
+
+                ui.column().w_fill().gap(8.).children(|ui| {
+                    let dir = self
+                        .host
+                        .config_path
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    ui.text(dir).text_sm().muted().truncate();
+                    ui.row().gap(8.).children(|ui| {
+                        if ui.button(i18n::t("settings.openConfig")).small().clicked() {
+                            open_config = true;
+                        }
+                        if ui.button(i18n::t("settings.openLogs")).small().clicked() {
+                            open_logs = true;
+                        }
+                    });
+                });
+
+                ui.container(Style::row().w_fill().h(1.).bg(t.border)).children(|_| {});
+
+                ui.text(format!("ADBDrive v{} · Rust · CPUI", env!("CARGO_PKG_VERSION")))
+                    .text_sm()
+                    .muted();
+            });
+        });
+
+        if self.minimize_to_tray != before_min {
+            if let Ok(mut cfg) = self.host.config.lock() {
+                cfg.minimize_to_tray = self.minimize_to_tray;
+            }
+            self.host.save_config();
+            self.host.log.info(
+                "设置",
+                if self.minimize_to_tray {
+                    "关闭窗口时收进托盘"
+                } else {
+                    "关闭窗口时退出程序"
+                },
+            );
+        }
+        if self.start_minimized != before_start {
+            if let Ok(mut cfg) = self.host.config.lock() {
+                cfg.start_minimized = self.start_minimized;
+            }
+            self.host.save_config();
+            self.host.log.info(
+                "设置",
+                if self.start_minimized {
+                    "启动时最小化到托盘"
+                } else {
+                    "启动时显示主窗口"
+                },
+            );
+        }
+        if self.run_at_startup != before_run {
+            match crate::win::startup_set_enabled(self.run_at_startup) {
+                Ok(()) => {
+                    self.host.log.info(
+                        "设置",
+                        if self.run_at_startup {
+                            "已启用开机自启"
+                        } else {
+                            "已关闭开机自启"
+                        },
+                    );
+                }
+                Err(error) => {
+                    // 写注册表失败（权限 / 安全软件拦截）：回滚勾选并提示。
+                    self.run_at_startup = !self.run_at_startup;
+                    self.host.log.warn("设置", format!("设置开机自启失败: {error}"));
+                    let message = i18n::f("banner.startupFailed", &[error]);
+                    self.set_banner(message, false);
+                }
+            }
+        }
+        if let Some(id) = new_language {
+            i18n::apply_id(Some(&id));
+            if let Ok(mut cfg) = self.host.config.lock() {
+                cfg.language = Some(id.clone());
+            }
+            self.host.save_config();
+            self.host.log.info("设置", format!("界面语言: {id}"));
+            // 整窗文案需要在下一帧按新语言重画（包括窗口标题）。
+            self.want_wake = true;
+        }
+        let _ = lang_before;
+        if open_config {
+            if let Some(dir) = self.host.config_path.parent() {
+                crate::win::open_folder(&dir.display().to_string());
+            }
+        }
+        if open_logs {
+            if let Some(dir) = self.host.log.log_dir() {
+                crate::win::open_folder(&dir.display().to_string());
+            }
+        }
+    }
+
+    // ===== 状态条 =====
+
+    fn draw_status_bar(&mut self, ui: &mut Ui<'_>) {
+        let adb_text = if self.host.adb_path.is_some() {
+            i18n::t("status.adbReady")
+        } else {
+            i18n::t("status.adbMissing")
+        };
+        let adb_color = if self.host.adb_path.is_some() {
+            Color::hex(C_GOOD)
+        } else {
+            Color::hex(C_BAD)
+        };
+        let adb_tip = self
+            .host
+            .adb_path
+            .clone()
+            .unwrap_or_else(|| i18n::t("status.adbPathMissing"));
+
+        let dokan_text = if self.host.dokan_status.installed {
+            i18n::t("status.dokanReady")
+        } else {
+            i18n::t("status.dokanMissing")
+        };
+        let dokan_color = if self.host.dokan_status.installed {
+            Color::hex(C_GOOD)
+        } else {
+            Color::hex(C_WARN)
+        };
+        let dokan_tip = self.host.dokan_status.text();
+
+        let mut refresh = false;
+        ui.row().w_fill().px(22.).pt(12.).pb(6.).items_center().children(|ui| {
+            ui.row().items_center().gap(8.).children(|ui| {
+                status_chip(ui, &adb_text, adb_color, &adb_tip);
+                status_chip(ui, &dokan_text, dokan_color, &dokan_tip);
+            });
+            ui.spacer();
+            if ui
+                .button("")
+                .icon(IconName::Refresh)
+                .outline()
+                .small()
+                .icon_only()
+                .tooltip(i18n::t("devices.refresh"))
+                .clicked()
+            {
+                refresh = true;
+            }
+        });
+        if refresh && !self.is_busy {
+            self.refresh_discovered();
+        }
+    }
+
+    // ===== 顶部提示条 =====
+
+    fn draw_banner(&mut self, ui: &mut Ui<'_>) {
+        let Some(banner) = self.banner.clone() else {
+            return;
+        };
+        let mut dismiss = false;
+        let mut download = false;
+        let mut recheck = false;
+
+        ui.column().w_fill().px(22.).pb(10.).children(|ui| {
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .items_center()
+                    .gap(8.)
+                    .px(14.)
+                    .py(10.)
+                    .rounded(8.)
+                    .bg(Color::hex(C_BANNER_BG))
+                    .border(1., Color::hex(C_BANNER_BORDER)),
+            )
+            .children(|ui| {
+                ui.text(&banner.message)
+                    .text_size(12.5)
+                    .text_color(Color::hex(C_BANNER_TEXT))
+                    .w_fill();
+                if banner.dokan_actions {
+                    if ui.button(i18n::t("banner.downloadDokan")).ghost().small().clicked() {
+                        download = true;
+                    }
+                    if ui.button(i18n::t("banner.recheck")).ghost().small().clicked() {
+                        recheck = true;
+                    }
+                }
+                if ui
+                    .button("")
+                    .icon(IconName::Close)
+                    .ghost()
+                    .small()
+                    .icon_only()
+                    .tooltip(i18n::t("banner.dismiss"))
+                    .clicked()
+                {
+                    dismiss = true;
+                }
+            });
+        });
+
+        if dismiss {
+            self.banner = None;
+        }
+        if download {
+            crate::win::open_url("https://github.com/dokan-dev/dokany/releases/latest");
+        }
+        if recheck {
+            let status = adbdrive_core::mount::DokanSupport::check();
+            self.dokan_missing = !status.installed;
+            if status.installed {
+                self.host.log.info("界面", status.text());
+                self.banner = None;
+            } else {
+                let message = i18n::f("banner.dokanMissing", &[status.text()]);
+                self.banner = Some(Banner {
+                    message,
+                    dokan_actions: true,
+                });
+            }
+        }
+    }
+
+    // ===== 主内容 =====
+
+    fn draw_main(&mut self, ui: &mut Ui<'_>) {
+        ui.row().w_fill().h_fill().px(22.).pb(12.).gap(14.).children(|ui| {
+            self.draw_devices_card(ui);
+            ui.column().w_fill().h_fill().gap(14.).children(|ui| {
+                self.draw_discovered_card(ui);
+                self.draw_add_card(ui);
+            });
+        });
+    }
+
+    fn draw_devices_card(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let sessions = self.host.manager.sessions();
+        let count_text = if sessions.is_empty() {
+            i18n::t("devices.countNone")
+        } else {
+            i18n::count("devices.count", sessions.len() as i64)
+        };
+
+        ui.container(
+            Style::column()
+                .w(440.)
+                .h_fill()
+                .p(14.)
+                .gap(10.)
+                .rounded(10.)
+                .bg(t.surface)
+                .border(1., t.border),
+        )
+        .children(|ui| {
+            ui.row().w_fill().items_center().gap(8.).children(|ui| {
+                ui.text(i18n::t("devices.title")).font_semibold().text_size(14.);
+                ui.text(count_text).text_sm().muted();
+            });
+
+            if sessions.is_empty() {
+                ui.column().w_fill().items_center().pt(24.).gap(6.).children(|ui| {
+                    ui.icon(IconName::Smartphone).size(28.).text_color(Color::hex(0x4A4F58));
+                    ui.text(i18n::t("devices.emptyTitle"))
+                        .text_size(13.)
+                        .text_color(Color::hex(0x9BA1AA));
+                    ui.text(i18n::t("devices.emptyHint"))
+                        .text_sm()
+                        .muted()
+                        .text_align(Align::Center);
+                });
+            } else {
+                ui.scroll().w_fill().h_fill().scrollbar(Scrollbar::Auto).children(|ui| {
+                    ui.column().w_fill().children(|ui| {
+                        for session in &sessions {
+                            self.draw_device_row(ui, session);
+                        }
+                    });
+                });
+            }
+        });
+
+        // 清理已移除设备的界面状态
+        let endpoints: std::collections::HashSet<String> =
+            sessions.iter().map(|s| s.endpoint()).collect();
+        self.device_ui.retain(|k, _| endpoints.contains(k));
+    }
+
+    fn draw_device_row(&mut self, ui: &mut Ui<'_>, session: &Arc<DeviceSession>) {
+        let t = ui.theme();
+        let endpoint = session.endpoint();
+        let mut dui: DeviceUi = self.device_ui.get(&endpoint).cloned().unwrap_or_default();
+        let config = session.config();
+        let state = session.state();
+        let state_text = i18n::t(state.label_key());
+        let status_text = session.status_text();
+        let display_name = session.display_name();
+        let color = status_color(state);
+        let mounted_letter = session.mount_letter();
+        let is_mounted = state == SessionState::Mounted && mounted_letter.is_some();
+        let can_connect = matches!(
+            state,
+            SessionState::Disconnected
+                | SessionState::Error
+                | SessionState::Offline
+                | SessionState::Unauthorized
+        );
+        let can_mount = state == SessionState::Connected;
+        let can_unmount = state == SessionState::Mounted;
+        let can_disconnect = matches!(
+            state,
+            SessionState::Connected
+                | SessionState::Mounted
+                | SessionState::Offline
+                | SessionState::Unauthorized
+                | SessionState::Error
+        );
+        let is_root = session.is_root();
+        let drive_text = mounted_letter
+            .map(|c| format!("{c}:"))
+            .unwrap_or_else(|| "—".to_string());
+        let detail = if matches!(state, SessionState::Connected | SessionState::Mounted) {
+            config.root_path.clone()
+        } else if status_text == state_text {
+            String::new()
+        } else {
+            status_text.clone()
+        };
+        let model = session.model_name();
+        let name_tip = match &model {
+            Some(m) if !m.is_empty() && !m.eq_ignore_ascii_case(&display_name) => {
+                if m.eq_ignore_ascii_case(&endpoint) {
+                    endpoint.clone()
+                } else {
+                    format!("{m} · {endpoint}")
+                }
+            }
+            _ => endpoint.clone(),
+        };
+
+        // 预取本地化文本，闭包里只动局部变量
+        let t_open = i18n::t("device.open");
+        let t_mount = i18n::t("device.mount");
+        let t_unmount = i18n::t("device.unmount");
+        let t_connect = i18n::t("device.connect");
+        let t_disconnect = i18n::t("device.disconnect");
+        let t_remove = i18n::t("device.remove");
+        let t_root_label = i18n::t("device.rootLabel");
+        let t_settings = i18n::t("device.settings");
+        let t_auto_connect = i18n::t("device.autoConnect");
+        let t_auto_mount = i18n::t("device.autoMount");
+        let t_more = i18n::t("device.more");
+        let t_open_drive = i18n::t("device.openDrive");
+        let t_not_mounted = i18n::t("device.notMounted");
+        let t_root_badge = i18n::t("device.rootBadgeTooltip");
+        let t_name_label = i18n::t("device.nameLabel");
+        let t_name_ph = i18n::t("device.namePlaceholder");
+        let t_letter_label = i18n::t("device.letterLabel");
+        let t_apply = i18n::t("device.apply");
+        let t_cancel = i18n::t("device.cancel");
+
+        let menu_presets: Vec<(String, String)> = vec![
+            (i18n::t("rootPreset.sdcard"), "/sdcard".to_string()),
+            ("/storage/emulated/0".to_string(), "/storage/emulated/0".to_string()),
+            ("/data/local/tmp".to_string(), "/data/local/tmp".to_string()),
+            (i18n::t("rootPreset.data"), "/data".to_string()),
+            (i18n::t("rootPreset.system"), "/system".to_string()),
+            (i18n::t("rootPreset.all"), "/".to_string()),
+        ];
+        let small_presets: [(&str, &str); 5] = [
+            ("/sdcard", "/sdcard"),
+            ("/storage/emulated/0", "/storage/emulated/0"),
+            ("/data", "/data"),
+            ("/system", "/system"),
+            ("/", "/"),
+        ];
+
+        let mut action: Option<RowAction> = None;
+        let mut apply_settings: Option<(String, String)> = None;
+        let mut cancel_settings = false;
+        let mut drive_choice: Option<String> = None;
+        let mut inner_clicked = false;
+        let mut row_response: Option<cpui::Response> = None;
+        let mounted_for_panel = is_mounted;
+
+        let drive_before = config
+            .drive_letter
+            .clone()
+            .unwrap_or_default()
+            .to_uppercase();
+        let drive_opts: Vec<(String, String)> = {
+            let used = DriveLetters::get_used();
+            let mut opts = vec![(String::new(), i18n::t("drive.auto"))];
+            for letter in "DEFGHIJKLMNOPQRSTUVWXYZ".chars() {
+                if !used.contains(&letter) {
+                    opts.push((letter.to_string(), format!("{letter}:")));
+                }
+            }
+            // 当前已配置的盘符即使已被占用（正在挂载）也要出现在列表里，否则下拉框显示空白。
+            if !drive_before.is_empty() && !opts.iter().any(|(v, _)| v == &drive_before) {
+                opts.push((drive_before.clone(), format!("{drive_before}:")));
+            }
+            opts
+        };
+
+        ui.container(
+            Style::column()
+                .w_fill()
+                .mb(6.)
+                .rounded(8.)
+                .bg(t.muted),
+        )
+        .children(|ui| {
+            let ((), resp) = ui
+                .container(Style::row().w_fill().h(40.).items_center().gap(8.).px(8.))
+                .children_with_response(|ui| {
+                    ui.text("●").text_size(10.).text_color(color);
+
+                    ui.row().w_fill().items_center().gap(8.).children(|ui| {
+                        ui.text(&display_name).text_size(13.).font_semibold().truncate().tooltip(&name_tip);
+                        ui.text(&state_text).text_size(11.5).font_semibold().text_color(color);
+                        if !detail.is_empty() {
+                            ui.text(&detail).text_sm().muted().truncate().tooltip(&status_text);
+                        }
+                    });
+
+                    if is_root {
+                        ui.badge("ROOT").warning().tooltip(&t_root_badge);
+                    }
+
+                    // 注意：这枚盘符按钮的「形状/数量」在整个设备行里必须与状态无关。
+                    // CPUI 的控件 id 是「父级 + 同类控件序号」，如果未挂载时换成 Badge、
+                    // 挂载时才是 Button，后面 `⋯` 按钮的 id 会随状态在 Button#0 / Button#1
+                    // 之间跳。菜单还在淡出时状态一旦切换（Connecting/Connected/Mounted），
+                    // 旧 id 的锚点矩形在新一帧里不存在 → 菜单会被摆到窗口左上角闪一下。
+                    // 所以这里始终用按钮，仅按是否已挂载切换 enabled 和 tooltip。
+                    let drive_tip = if is_mounted {
+                        t_open_drive.clone()
+                    } else {
+                        t_not_mounted.clone()
+                    };
+                    if ui
+                        .button(&drive_text)
+                        .small()
+                        .outline()
+                        .disabled(!is_mounted)
+                        .tooltip(&drive_tip)
+                        .clicked()
+                        && is_mounted
+                    {
+                        inner_clicked = true;
+                        if let Some(letter) = mounted_letter {
+                            action = Some(RowAction::OpenDrive(letter));
+                        }
+                    }
+
+                    let more = ui
+                        .button("")
+                        .icon(IconName::More)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip(&t_more)
+                        .response();
+                    ui.dropdown_menu(&more).children(|ui| {
+                        // 同理：菜单项必须始终按同样顺序创建，只切换 disabled/checked，
+                        // 否则状态变化会让后面「挂载根」子菜单行的 id 漂移，连同上面的
+                        // 锚点问题一起造成菜单闪到左上角。
+                        if ui.menu_item(&t_open).disabled(!is_mounted).clicked() {
+                            inner_clicked = true;
+                            if let Some(letter) = mounted_letter {
+                                action = Some(RowAction::OpenDrive(letter));
+                            }
+                        }
+                        if ui.menu_item(&t_mount).disabled(!can_mount).clicked() {
+                            inner_clicked = true;
+                            action = Some(RowAction::Mount);
+                        }
+                        if ui.menu_item(&t_unmount).disabled(!can_unmount).clicked() {
+                            inner_clicked = true;
+                            action = Some(RowAction::Unmount);
+                        }
+                        if ui.menu_item(&t_connect).disabled(!can_connect).clicked() {
+                            inner_clicked = true;
+                            action = Some(RowAction::Connect);
+                        }
+                        if ui.menu_item(&t_disconnect).disabled(!can_disconnect).clicked() {
+                            inner_clicked = true;
+                            action = Some(RowAction::Disconnect);
+                        }
+                        ui.menu_separator();
+                        ui.submenu(&t_root_label).children(|ui| {
+                            ui.menu_label(&config.root_path);
+                            ui.menu_separator();
+                            for (label, value) in &menu_presets {
+                                if ui.menu_item(label).clicked() {
+                                    inner_clicked = true;
+                                    action = Some(RowAction::PickRoot(value.clone()));
+                                }
+                            }
+                        });
+                        if ui.menu_item(&t_settings).clicked() {
+                            inner_clicked = true;
+                            action = Some(RowAction::ToggleSettings);
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item(&t_auto_connect)
+                            .checked(config.auto_connect)
+                            .clicked()
+                        {
+                            inner_clicked = true;
+                            action = Some(RowAction::SetAutoConnect(!config.auto_connect));
+                        }
+                        if ui
+                            .menu_item(&t_auto_mount)
+                            .checked(config.auto_mount)
+                            .clicked()
+                        {
+                            inner_clicked = true;
+                            action = Some(RowAction::SetAutoMount(!config.auto_mount));
+                        }
+                        ui.menu_separator();
+                        if ui.menu_item(&t_remove).danger().clicked() {
+                            inner_clicked = true;
+                            action = Some(RowAction::Remove);
+                        }
+                    });
+                });
+            row_response = Some(resp);
+
+            if dui.editing {
+                let mut drive_val = drive_before.clone();
+                ui.column().w_fill().pl(18.).pr(8.).pb(8.).gap(8.).children(|ui| {
+                    ui.row().w_fill().items_center().gap(8.).children(|ui| {
+                        ui.text(&t_name_label).text_sm().muted().w(54.);
+                        ui.text_input(&mut dui.name_draft)
+                            .placeholder(&t_name_ph)
+                            .small()
+                            .w_fill();
+                    });
+                    ui.row().w_fill().items_center().gap(8.).children(|ui| {
+                        ui.text(&t_letter_label).text_sm().muted().w(54.);
+                        let _ = ui
+                            .select(&mut drive_val, &drive_opts)
+                            .small()
+                            .w(132.)
+                            .disabled(mounted_for_panel);
+                    });
+                    ui.row().w_fill().items_center().gap(8.).children(|ui| {
+                        ui.text(&t_root_label).text_sm().muted().w(54.);
+                        ui.text_input(&mut dui.root_draft)
+                            .placeholder("/sdcard")
+                            .small()
+                            .w_fill();
+                        let arrow = ui
+                            .button("")
+                            .icon(IconName::ChevronDown)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip(i18n::t("device.presetsTooltip"))
+                            .response();
+                        ui.dropdown_menu(&arrow).children(|ui| {
+                            for (label, value) in &menu_presets {
+                                if ui.menu_item(label).clicked() {
+                                    dui.root_draft = value.clone();
+                                }
+                            }
+                        });
+                    });
+                    ui.flow().gap(6.).children(|ui| {
+                        for (label, value) in small_presets {
+                            if ui.button(label).small().outline().clicked() {
+                                dui.root_draft = value.to_string();
+                            }
+                        }
+                    });
+                    ui.row().w_fill().justify_end().gap(6.).items_center().children(|ui| {
+                        if ui.button(&t_cancel).ghost().small().clicked() {
+                            cancel_settings = true;
+                        }
+                        if ui.button(&t_apply).primary().small().clicked() {
+                            apply_settings = Some((dui.name_draft.clone(), dui.root_draft.clone()));
+                        }
+                    });
+                });
+                if drive_val != drive_before {
+                    drive_choice = Some(drive_val);
+                }
+            }
+
+            if let Some(error) = &dui.error {
+                ui.text(error)
+                    .text_size(11.)
+                    .text_color(Color::hex(C_BAD))
+                    .ml(18.)
+                    .mb(6.);
+            }
+        });
+
+        let row_clicked = row_response.map(|r| r.clicked()).unwrap_or(false);
+        if row_clicked && !inner_clicked && action.is_none() {
+            action = Some(RowAction::ToggleSettings);
+        }
+
+        // 执行动作
+        match action {
+            Some(RowAction::ToggleSettings) => {
+                if dui.editing {
+                    dui.editing = false;
+                    dui.root_draft = config.root_path.clone();
+                    dui.name_draft = config.display_name.clone().unwrap_or_default();
+                } else {
+                    dui.editing = true;
+                    dui.root_draft = config.root_path.clone();
+                    dui.name_draft = config.display_name.clone().unwrap_or_default();
+                    dui.error = None;
+                }
+            }
+            Some(RowAction::PickRoot(root)) => {
+                let normalized = DeviceSession::normalize_root_path(Some(&root));
+                dui.error = None;
+                if normalized != config.root_path || state == SessionState::Error {
+                    self.act_apply_root(session, normalized);
+                }
+            }
+            Some(RowAction::OpenDrive(letter)) => self.act_open_drive(letter),
+            Some(RowAction::Connect) => {
+                dui.error = None;
+                self.act_connect(session);
+            }
+            Some(RowAction::Mount) => {
+                dui.error = None;
+                self.act_mount(session);
+            }
+            Some(RowAction::Unmount) => {
+                dui.error = None;
+                self.act_unmount(session);
+            }
+            Some(RowAction::Disconnect) => {
+                dui.error = None;
+                self.act_disconnect(session);
+            }
+            Some(RowAction::Remove) => self.act_remove(session),
+            Some(RowAction::SetAutoConnect(value)) => {
+                self.update_session_config(session, |cfg| cfg.auto_connect = value);
+            }
+            Some(RowAction::SetAutoMount(value)) => {
+                self.update_session_config(session, |cfg| cfg.auto_mount = value);
+            }
+            None => {}
+        }
+
+        if let Some(letter) = drive_choice {
+            let value = if letter.is_empty() { None } else { Some(letter) };
+            self.update_session_config(session, |cfg| cfg.drive_letter = value);
+        }
+        if cancel_settings {
+            dui.editing = false;
+            dui.root_draft = config.root_path.clone();
+            dui.name_draft = config.display_name.clone().unwrap_or_default();
+            dui.error = None;
+        }
+        if let Some((name, root)) = apply_settings {
+            dui.editing = false;
+            dui.root_draft = root.clone();
+            dui.name_draft = name.clone();
+            dui.error = None;
+            self.apply_settings(session, &name, &root);
+        }
+
+        if dui.editing || dui.error.is_some() {
+            self.device_ui.insert(endpoint, dui);
+        } else {
+            self.device_ui.remove(&endpoint);
+        }
+    }
+
+    fn draw_discovered_card(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let items = self.discovered.clone();
+        let count_text = self.discovered_count.clone();
+        let mut clicked: Option<String> = None;
+
+        let connect_label = i18n::t("device.connect");
+        let mount_label = i18n::t("device.mount");
+
+        ui.container(
+            Style::column()
+                .w_fill()
+                .p(14.)
+                .gap(8.)
+                .rounded(10.)
+                .bg(t.surface)
+                .border(1., t.border),
+        )
+        .children(|ui| {
+            ui.row().w_fill().items_center().justify_between().children(|ui| {
+                ui.text(i18n::t("discovered.title")).font_semibold().text_size(14.);
+                ui.text(&count_text).text_sm().muted();
+            });
+            if items.is_empty() {
+                ui.text(i18n::t("devices.discoveredNone")).text_sm().muted();
+            } else {
+                ui.scroll().w_fill().max_h(128.).scrollbar(Scrollbar::Auto).children(|ui| {
+                    for item in &items {
+                        let label = if item.saved { &connect_label } else { &mount_label };
+                        ui.row().w_fill().items_center().gap(8.).py(4.).children(|ui| {
+                            ui.text("●")
+                                .text_size(8.)
+                                .text_color(if item.online {
+                                    Color::hex(C_GOOD)
+                                } else {
+                                    Color::hex(C_MUTED)
+                                });
+                            ui.column().w_fill().gap(1.).children(|ui| {
+                                ui.text(&item.name).text_size(12.5).truncate();
+                                ui.text(&item.serial).text_sm().muted().truncate();
+                            });
+                            ui.text(describe_state(item.state)).text_sm().muted();
+                            if item.online && ui.button(label).small().clicked() {
+                                clicked = Some(item.serial.clone());
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        if let Some(serial) = clicked {
+            if let Some(item) = items.iter().find(|d| d.serial == serial) {
+                self.act_mount_discovered(item);
+            }
+        }
+    }
+
+    fn draw_add_card(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let mut add = false;
+        let busy = self.is_busy;
+
+        let drive_opts: Vec<(String, String)> = {
+            let used = DriveLetters::get_used();
+            let mut opts = vec![(String::new(), i18n::t("drive.auto"))];
+            for letter in "DEFGHIJKLMNOPQRSTUVWXYZ".chars() {
+                if !used.contains(&letter) {
+                    opts.push((letter.to_string(), format!("{letter}:")));
+                }
+            }
+            opts
+        };
+        let presets: Vec<(String, String)> = vec![
+            (i18n::t("rootPreset.sdcard"), "/sdcard".to_string()),
+            ("/storage/emulated/0".to_string(), "/storage/emulated/0".to_string()),
+            ("/data/local/tmp".to_string(), "/data/local/tmp".to_string()),
+            (i18n::t("rootPreset.data"), "/data".to_string()),
+            (i18n::t("rootPreset.system"), "/system".to_string()),
+            (i18n::t("rootPreset.all"), "/".to_string()),
+        ];
+
+        ui.container(
+            Style::column()
+                .w_fill()
+                .p(14.)
+                .gap(10.)
+                .rounded(10.)
+                .bg(t.surface)
+                .border(1., t.border),
+        )
+        .children(|ui| {
+            ui.text(i18n::t("add.title")).font_semibold().text_size(14.);
+            ui.row().w_fill().gap(8.).children(|ui| {
+                ui.text_input(&mut self.new_endpoint)
+                    .placeholder("192.168.1.20:5555")
+                    .w_fill();
+                ui.text_input(&mut self.new_name)
+                    .placeholder(i18n::t("add.namePlaceholder"))
+                    .w(150.);
+            });
+            ui.row().w_fill().gap(8.).items_center().children(|ui| {
+                ui.row().w_fill().gap(4.).items_center().children(|ui| {
+                    ui.text_input(&mut self.new_root)
+                        .tooltip(i18n::t("add.rootTooltip"))
+                        .w_fill();
+                    let arrow = ui
+                        .button("")
+                        .icon(IconName::ChevronDown)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip(i18n::t("device.presetsTooltip"))
+                        .response();
+                    ui.dropdown_menu(&arrow).children(|ui| {
+                        for (label, value) in &presets {
+                            if ui.menu_item(label).clicked() {
+                                self.new_root = value.clone();
+                            }
+                        }
+                    });
+                });
+                let _ = ui
+                    .select(&mut self.new_drive, &drive_opts)
+                    .w(96.)
+                    .aria_label(i18n::t("device.preferredDrive"));
+                if ui
+                    .button(i18n::t("add.connectAndMount"))
+                    .primary()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    add = true;
+                }
+            });
+            ui.row().w_fill().gap(18.).items_center().children(|ui| {
+                ui.checkbox(&mut self.new_auto_connect, i18n::t("add.autoConnectOnStart"));
+                ui.checkbox(&mut self.new_auto_mount, i18n::t("add.autoMountAfterConnect"));
+            });
+            ui.container(Style::row().w_fill().h(1.).bg(t.border)).children(|_| {});
+            ui.column().w_fill().gap(6.).children(|ui| {
+                ui.text(i18n::t("add.prerequisites")).font_semibold().text_size(13.);
+                ui.text(i18n::t("add.prerequisitesText")).text_sm().muted();
+            });
+        });
+
+        if add {
+            self.act_add_device();
+        }
+    }
+
+    // ===== 日志 =====
+
+    fn draw_logs(&mut self, ui: &mut Ui<'_>) {
+        let rows = self.log.visible_rows();
+        let selected_count = self.log.selected.len();
+        let search_empty = self.log.search.trim().is_empty();
+
+        let count_text = if search_empty {
+            i18n::count("logs.count", rows.len() as i64)
+        } else {
+            i18n::f(
+                "logs.searchCount",
+                &[rows.len().to_string(), self.log.filtered_total().to_string()],
+            )
+        };
+
+        let mut want_toggle = false;
+        let mut want_clear = false;
+        let mut want_open_dir = false;
+        let mut want_copy_all = false;
+        let mut want_copy_selected = false;
+        let mut want_level: Option<usize> = None;
+        let mut clicked_row: Option<u64> = None;
+        let mut clear_search = false;
+
+        let hint = self
+            .log
+            .copy_hint
+            .as_ref()
+            .filter(|(_, at)| at.elapsed().as_secs_f32() < 2.0)
+            .map(|(text, _)| text.clone());
+
+        let level_opts: Vec<(usize, String)> = vec![
+            (0, i18n::t("logs.level.info")),
+            (1, i18n::t("logs.level.all")),
+            (2, i18n::t("logs.level.warn")),
+            (3, i18n::t("logs.level.error")),
+        ];
+        let t = ui.theme();
+        let copy_selected_label = if selected_count == 1 {
+            i18n::t("logs.copySelected.one")
+        } else {
+            i18n::f("logs.copySelected", &[selected_count.to_string()])
+        };
+
+        ui.container(Style::row().w_fill().px(22.).pb(0.))
+            .children(|ui| {
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .px(14.)
+                        .py(10.)
+                        .gap(8.)
+                        .rounded(10.)
+                        .bg(t.surface)
+                        .border(1., t.border),
+                )
+                .children(|ui| {
+                    ui.row().w_fill().items_center().gap(8.).children(|ui| {
+                        ui.text(i18n::t("logs.title")).font_semibold().text_size(14.);
+                        ui.text(count_text).text_sm().muted();
+                        let mut level_val = self.log.level;
+                        let _ = ui.select(&mut level_val, &level_opts).small().w(128.);
+                        if level_val != self.log.level {
+                            want_level = Some(level_val);
+                        }
+                        ui.text_input(&mut self.log.search)
+                            .placeholder(i18n::t("logs.searchPlaceholder"))
+                            .small()
+                            .w(180.);
+                        if !self.log.search.is_empty()
+                            && ui
+                                .button("")
+                                .icon(IconName::Close)
+                                .ghost()
+                                .small()
+                                .icon_only()
+                                .tooltip(i18n::t("logs.searchClear"))
+                                .clicked()
+                        {
+                            clear_search = true;
+                        }
+                        ui.spacer();
+                        if let Some(hint) = &hint {
+                            ui.text(hint).text_sm().text_color(Color::hex(C_GOOD));
+                        }
+                        if selected_count > 0
+                            && ui.button(&copy_selected_label).ghost().small().clicked()
+                        {
+                            want_copy_selected = true;
+                        }
+                        if ui.button(i18n::t("logs.copyAll")).ghost().small().clicked() {
+                            want_copy_all = true;
+                        }
+                        if ui.button(i18n::t("logs.clear")).ghost().small().clicked() {
+                            want_clear = true;
+                        }
+                        if ui.button(i18n::t("logs.openFolder")).ghost().small().clicked() {
+                            want_open_dir = true;
+                        }
+                        if ui.button(i18n::t("logs.toggle")).ghost().small().clicked() {
+                            want_toggle = true;
+                        }
+                    });
+
+                    if self.log.visible {
+                        ui.container(
+                            Style::column()
+                                .w_fill()
+                                .h(132.)
+                                .rounded(8.)
+                                .bg(Color::hex(C_LOG_BG))
+                                .p(6.),
+                        )
+                        .children(|ui| {
+                            if rows.is_empty() && !search_empty {
+                                ui.column()
+                                    .w_fill()
+                                    .h_fill()
+                                    .items_center()
+                                    .justify_center()
+                                    .children(|ui| {
+                                        ui.text(i18n::t("logs.noMatch")).text_sm().muted();
+                                    });
+                            } else {
+                                let selected = self.log.selected.clone();
+                                ui.list(rows.len())
+                                    .row_height(19.)
+                                    .fill()
+                                    .stick_to_end()
+                                    .scrollbar(Scrollbar::Hover)
+                                    .show(|ui, i| {
+                                        let (id, entry) = &rows[i];
+                                        let is_selected = selected.contains(id);
+                                        let time = entry.timestamp.format("%H:%M:%S").to_string();
+                                        let ((), resp) = ui
+                                            .row()
+                                            .w_fill()
+                                            .h(19.)
+                                            .items_center()
+                                            .gap(8.)
+                                            .px(4.)
+                                            .rounded(3.)
+                                            .when(is_selected, |s| s.bg(Color::hex(C_SELECTED)))
+                                            .children_with_response(|ui| {
+                                                ui.text(time)
+                                                    .mono()
+                                                    .text_size(11.)
+                                                    .text_color(Color::hex(0x7C838D));
+                                                ui.text(entry.level.short())
+                                                    .mono()
+                                                    .text_size(11.)
+                                                    .text_color(level_color(entry.level));
+                                                ui.text(&entry.message)
+                                                    .mono()
+                                                    .text_size(11.)
+                                                    .text_color(Color::hex(C_LOG_TEXT))
+                                                    .truncate();
+                                            });
+                                        if resp.clicked() {
+                                            clicked_row = Some(*id);
+                                        }
+                                    });
+                            }
+                        });
+                    }
+                });
+            });
+
+        if let Some(level) = want_level {
+            self.log.level = level;
+        }
+        if clear_search {
+            self.log.search.clear();
+        }
+        if let Some(id) = clicked_row {
+            if !self.log.selected.remove(&id) {
+                self.log.selected.insert(id);
+            }
+        }
+        if want_toggle {
+            self.log.visible = !self.log.visible;
+        }
+        if want_clear {
+            self.log.buffer.clear();
+            self.log.selected.clear();
+            self.log.search.clear();
+        }
+        if want_open_dir {
+            if let Some(dir) = self.host.log.log_dir() {
+                crate::win::open_folder(&dir.display().to_string());
+            }
+        }
+        if want_copy_all {
+            let lines: Vec<String> = rows.iter().map(|(_, e)| full_line(e)).collect();
+            self.copy_text(lines.join("\r\n"), lines.len());
+        } else if want_copy_selected && selected_count > 0 {
+            let lines: Vec<String> = rows
+                .iter()
+                .filter(|(id, _)| self.log.selected.contains(id))
+                .map(|(_, e)| full_line(e))
+                .collect();
+            self.copy_text(lines.join("\r\n"), lines.len());
+        }
+
+        // 复制提示 2 秒后消失
+        if let Some((_, at)) = &self.log.copy_hint {
+            if at.elapsed().as_secs_f32() < 2.0 {
+                ui.request_repaint_after(std::time::Duration::from_millis(250));
+            } else {
+                self.log.copy_hint = None;
+            }
+        }
+    }
+
+    // ===== 页脚 =====
+
+    fn draw_footer(&mut self, ui: &mut Ui<'_>) {
+        let config_text = self.host.config_path.display().to_string();
+        ui.row().w_fill().px(24.).py(8.).items_center().children(|ui| {
+            ui.text(i18n::t("app.footer")).text_sm().muted();
+            ui.spacer();
+            ui.text(&config_text).text_sm().muted().truncate().tooltip(&config_text);
+        });
+    }
+}
+
+fn status_chip(ui: &mut Ui<'_>, text: &str, color: Color, tooltip: &str) {
+    let t = ui.theme();
+    let ((), resp) = ui
+        .container(Style::row().items_center().gap(6.).px(8.).py(4.).rounded(6.).bg(t.muted))
+        .children_with_response(|ui| {
+            ui.text("●").text_size(9.).text_color(color);
+            ui.text(text).text_size(12.);
+        });
+    ui.tooltip(&resp, tooltip);
+}
+
+fn full_line(entry: &LogEntry) -> String {
+    let category = if entry.category.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}: ", entry.category)
+    };
+    format!(
+        "{} [{}] {}{}",
+        entry.timestamp.format("%Y-%m-%d %H:%M:%S%.3f"),
+        entry.level.short(),
+        category,
+        entry.message
+    )
+}
+

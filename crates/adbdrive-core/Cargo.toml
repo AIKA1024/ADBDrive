@@ -1,0 +1,19 @@
+[package]
+name = "adbdrive-core"
+version.workspace = true
+edition.workspace = true
+description = "ADB protocol, virtual filesystem and Dokan mount core for ADBDrive"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+] }

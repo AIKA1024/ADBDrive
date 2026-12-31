@@ -1,0 +1,23 @@
+[package]
+name = "adbdrive-app"
+version.workspace = true
+edition.workspace = true
+description = "ADBDrive desktop UI built with CPUI"
+
+[dependencies]
+adbdrive-core.workspace = true
+chrono.workspace = true
+cpui.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

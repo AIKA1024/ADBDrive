@@ -1,17 +1,7 @@
-# 构建产物
-bin/
-obj/
-publish/
+/target
+**/*.rs.bk
+*.pdb
+/release
 
-# 用户本地设置
-*.user
-*.suo
-.vs/
-.idea/
-
-# 工具产物
-__pycache__/
-*.pyc
-
-# WorkBuddy 本机工作区数据
+# 本机工作区数据
 .workbuddy/
