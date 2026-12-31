@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "adbdrive-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "adbdrive-core",
  "chrono",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "adbdrive-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "adbdrive-selftest"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "adbdrive-core",
  "chrono",

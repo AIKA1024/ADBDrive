@@ -10,8 +10,8 @@ fn main() {
     res.set("FileDescription", "ADBDrive");
     res.set("ProductName", "ADBDrive");
     res.set("OriginalFilename", "ADBDrive.exe");
-    res.set("FileVersion", "0.2.0.0");
-    res.set("ProductVersion", "0.2.0");
+    res.set("FileVersion", "0.3.0.0");
+    res.set("ProductVersion", "0.3.0");
     if let Err(error) = res.compile() {
         eprintln!("cargo:warning=嵌入 Windows 资源失败: {error}");
     }
