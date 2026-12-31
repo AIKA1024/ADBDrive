@@ -1,6 +1,7 @@
 //! 界面绘制（CPUI 立即模式）。
 
 use adbdrive_core::adb::server::describe_state;
+use adbdrive_core::config::CloseAction;
 use adbdrive_core::i18n;
 use adbdrive_core::log::{LogEntry, LogLevel};
 use adbdrive_core::mount::DriveLetters;
@@ -68,6 +69,66 @@ impl AdbDriveApp {
             self.draw_logs(ui);
             self.draw_footer(ui);
         });
+        self.draw_close_dialog(ui);
+    }
+
+    /// 关闭窗口且设置为「每次询问」时的确认对话框。
+    fn draw_close_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !self.ask_close {
+            return;
+        }
+        ui.open_dialog("close-choice");
+        let mut picked: Option<Option<CloseAction>> = None;
+        ui.dialog("close-choice")
+            .title(i18n::t("closeAsk.title"))
+            .children(|ui| {
+                ui.text(i18n::t("closeAsk.message")).text_sm().muted();
+                ui.row().w_fill().justify_end().gap(8.).children(|ui| {
+                    if ui.button(i18n::t("closeAsk.cancel")).ghost().small().clicked() {
+                        picked = Some(None);
+                    }
+                    if ui
+                        .button(i18n::t("closeAction.tray"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        picked = Some(Some(CloseAction::Tray));
+                    }
+                    if ui
+                        .button(i18n::t("closeAction.exit"))
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
+                        picked = Some(Some(CloseAction::Exit));
+                    }
+                });
+            });
+        if ui.dialog_dismissed("close-choice") {
+            self.ask_close = false;
+            ui.close_dialog("close-choice");
+            return;
+        }
+        if let Some(choice) = picked {
+            self.ask_close = false;
+            ui.close_dialog("close-choice");
+            match choice {
+                Some(CloseAction::Tray) => {
+                    self.pending_hide = true;
+                    if let Some(waker) = self.waker.clone() {
+                        waker.wake();
+                    }
+                }
+                Some(CloseAction::Exit) => {
+                    self.exit_requested = true;
+                    if let Some(waker) = self.waker.clone() {
+                        waker.wake();
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // ===== 顶栏 + 设置 =====
@@ -97,7 +158,7 @@ impl AdbDriveApp {
 
     fn draw_settings_popover(&mut self, ui: &mut Ui<'_>, anchor: &cpui::Response) {
         let t = ui.theme();
-        let before_min = self.minimize_to_tray;
+        let before_close = self.close_action;
         let before_start = self.start_minimized;
         let before_run = self.run_at_startup;
         let lang_before = self.title_language;
@@ -110,7 +171,19 @@ impl AdbDriveApp {
                 ui.text(i18n::t("settings.title")).font_semibold().text_size(14.);
 
                 ui.column().w_fill().gap(8.).children(|ui| {
-                    ui.checkbox(&mut self.minimize_to_tray, i18n::t("settings.minimizeToTray"));
+                    let mut selected = self.close_action.key().to_string();
+                    let options = vec![
+                        ("tray".to_string(), i18n::t("closeAction.tray")),
+                        ("exit".to_string(), i18n::t("closeAction.exit")),
+                        ("ask".to_string(), i18n::t("closeAction.ask")),
+                    ];
+                    ui.row().w_fill().items_center().justify_between().children(|ui| {
+                        ui.text(i18n::t("settings.closeAction")).text_sm().muted();
+                        let _ = ui.select(&mut selected, &options).w(150.);
+                    });
+                    if let Some(action) = CloseAction::parse(&selected) {
+                        self.close_action = action;
+                    }
                     ui.checkbox(&mut self.start_minimized, i18n::t("settings.startMinimized"));
                     ui.checkbox(&mut self.run_at_startup, i18n::t("settings.runAtStartup"));
                 });
@@ -159,18 +232,19 @@ impl AdbDriveApp {
             });
         });
 
-        if self.minimize_to_tray != before_min {
+        if self.close_action != before_close {
+            let action = self.close_action;
             if let Ok(mut cfg) = self.host.config.lock() {
-                cfg.minimize_to_tray = self.minimize_to_tray;
+                cfg.set_close_action(action);
             }
             self.host.save_config();
             self.host.log.info(
                 "设置",
-                if self.minimize_to_tray {
-                    "关闭窗口时收进托盘"
-                } else {
-                    "关闭窗口时退出程序"
-                },
+                format!("关闭窗口时{}", match action {
+                    CloseAction::Tray => "最小化到托盘",
+                    CloseAction::Exit => "直接退出",
+                    CloseAction::Ask => "每次询问",
+                }),
             );
         }
         if self.start_minimized != before_start {

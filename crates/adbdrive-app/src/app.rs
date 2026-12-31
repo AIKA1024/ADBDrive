@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use adbdrive_core::adb::{AdbDeviceInfo, AdbDeviceState};
-use adbdrive_core::config::DeviceConfig;
+use adbdrive_core::config::{CloseAction, DeviceConfig};
 use adbdrive_core::i18n::{self, AppLanguage};
 use adbdrive_core::log::{LogEntry, LogLevel};
 use adbdrive_core::session::{DeviceSession, SessionState};
@@ -142,7 +142,8 @@ pub struct AdbDriveApp {
     pub is_busy: bool,
     pub log: LogUi,
     pub device_ui: HashMap<String, DeviceUi>,
-    pub minimize_to_tray: bool,
+    pub close_action: CloseAction,
+    pub ask_close: bool,
     pub start_minimized: bool,
     pub run_at_startup: bool,
     pub exiting: bool,
@@ -161,11 +162,11 @@ pub struct AdbDriveApp {
 
 impl AdbDriveApp {
     pub fn new(host: Arc<Host>, rx: Receiver<UiEvent>, startup_launch: bool) -> Self {
-        let (minimize_to_tray, start_minimized) = host
+        let (close_action, start_minimized) = host
             .config
             .lock()
-            .map(|c| (c.minimize_to_tray, c.start_minimized))
-            .unwrap_or((true, false));
+            .map(|c| (c.close_action(), c.start_minimized))
+            .unwrap_or((CloseAction::Ask, false));
         let dokan_missing = !host.dokan_status.installed;
         let banner = if dokan_missing {
             Some(Banner {
@@ -202,7 +203,8 @@ impl AdbDriveApp {
             is_busy: false,
             log,
             device_ui: HashMap::new(),
-            minimize_to_tray,
+            close_action,
+            ask_close: false,
             start_minimized,
             run_at_startup: win::startup_is_enabled(),
             exiting: false,
@@ -659,17 +661,31 @@ impl App for AdbDriveApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        if self.minimize_to_tray && !self.exiting {
-            // 收进托盘：保持窗口存在但隐藏，从托盘「显示主窗口」再回来。
-            self.pending_hide = true;
-            if let Some(waker) = self.waker.clone() {
-                waker.wake();
+        if self.exiting {
+            return true;
+        }
+        match self.close_action {
+            CloseAction::Ask => {
+                // 每次询问：先留住窗口，由界面弹窗让用户选「最小化到托盘 / 直接退出 / 取消」。
+                self.ask_close = true;
+                if let Some(waker) = self.waker.clone() {
+                    waker.wake();
+                }
+                false
             }
-            false
-        } else {
-            self.exiting = true;
-            self.host.shutdown();
-            true
+            CloseAction::Tray => {
+                // 收进托盘：保持窗口存在但隐藏，从托盘「显示主窗口」再回来。
+                self.pending_hide = true;
+                if let Some(waker) = self.waker.clone() {
+                    waker.wake();
+                }
+                false
+            }
+            CloseAction::Exit => {
+                self.exiting = true;
+                self.host.shutdown();
+                true
+            }
         }
     }
 }

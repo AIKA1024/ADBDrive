@@ -49,6 +49,44 @@ impl DeviceConfig {
     }
 }
 
+/// 关闭主窗口时的行为。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseAction {
+    /// 收进托盘继续在后台运行。
+    Tray,
+    /// 直接退出程序。
+    Exit,
+    /// 每次关闭都弹窗询问。
+    Ask,
+}
+
+impl CloseAction {
+    pub fn key(self) -> &'static str {
+        match self {
+            CloseAction::Tray => "tray",
+            CloseAction::Exit => "exit",
+            CloseAction::Ask => "ask",
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            CloseAction::Tray => "closeAction.tray",
+            CloseAction::Exit => "closeAction.exit",
+            CloseAction::Ask => "closeAction.ask",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "tray" => Some(CloseAction::Tray),
+            "exit" => Some(CloseAction::Exit),
+            "ask" => Some(CloseAction::Ask),
+            _ => None,
+        }
+    }
+}
+
 /// 应用配置。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -57,7 +95,11 @@ pub struct AppConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adb_path: Option<String>,
     pub start_minimized: bool,
+    /// 旧版布尔开关（关闭时收进托盘）；仍写出以兼容旧版本阅读。
     pub minimize_to_tray: bool,
+    /// 关闭主窗口时的行为："tray" / "exit" / "ask"；缺省（旧配置）时由 minimize_to_tray 推导。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_action: Option<String>,
     /// 界面语言："system" / "zh-Hans" / "en"；None 等同 system。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
@@ -73,10 +115,31 @@ impl Default for AppConfig {
             adb_path: None,
             start_minimized: false,
             minimize_to_tray: true,
+            close_action: Some(CloseAction::Ask.key().to_string()),
             language: None,
             cache_seconds: 3,
             devices: Vec::new(),
         }
+    }
+}
+
+impl AppConfig {
+    /// 生效的关闭行为：优先 closeAction；旧配置没这个字段时按 minimizeToTray 推导（true=收进托盘，false=直接退出）。
+    pub fn close_action(&self) -> CloseAction {
+        self.close_action
+            .as_deref()
+            .and_then(CloseAction::parse)
+            .unwrap_or(if self.minimize_to_tray {
+                CloseAction::Tray
+            } else {
+                CloseAction::Exit
+            })
+    }
+
+    /// 写入新的关闭行为，并同步旧布尔字段供旧版本读取。
+    pub fn set_close_action(&mut self, action: CloseAction) {
+        self.close_action = Some(action.key().to_string());
+        self.minimize_to_tray = action == CloseAction::Tray;
     }
 }
 

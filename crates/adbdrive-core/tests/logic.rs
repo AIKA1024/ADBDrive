@@ -1,7 +1,7 @@
 use adbdrive_core::adb::wire;
 use adbdrive_core::adb::server::parse_devices;
 use adbdrive_core::adb::{AdbError, AdbErrorKind, DevicePathMapper, WildcardMatcher};
-use adbdrive_core::config::{AppConfig, ConfigStore, DeviceConfig};
+use adbdrive_core::config::{AppConfig, CloseAction, ConfigStore, DeviceConfig};
 use adbdrive_core::fs::AdbFileSystem;
 use adbdrive_core::session::{root_allowed_for_non_root, DeviceSession};
 
@@ -193,4 +193,29 @@ fn non_root_mount_roots_are_limited_to_shared_storage() {
     for denied in ["/", "/data", "/data/system", "/system", "/vendor", "/cache", "/data/media"] {
         assert!(!root_allowed_for_non_root(denied), "{denied} 需要 root，应被拒绝");
     }
+}
+
+#[test]
+fn close_action_supports_legacy_bool_and_three_way_mode() {
+    let mut config = AppConfig::default();
+    assert_eq!(config.close_action(), CloseAction::Ask);
+
+    // 旧配置：没有 closeAction 字段时按 minimizeToTray 推导。
+    config.close_action = None;
+    config.minimize_to_tray = true;
+    assert_eq!(config.close_action(), CloseAction::Tray);
+    config.minimize_to_tray = false;
+    assert_eq!(config.close_action(), CloseAction::Exit);
+
+    // 新三态写回并同步旧字段。
+    config.set_close_action(CloseAction::Ask);
+    assert_eq!(config.close_action(), CloseAction::Ask);
+    assert!(!config.minimize_to_tray);
+    assert_eq!(config.close_action.as_deref(), Some("ask"));
+    config.set_close_action(CloseAction::Tray);
+    assert_eq!(config.close_action(), CloseAction::Tray);
+    assert!(config.minimize_to_tray);
+    config.set_close_action(CloseAction::Exit);
+    assert_eq!(config.close_action(), CloseAction::Exit);
+    assert!(!config.minimize_to_tray);
 }
