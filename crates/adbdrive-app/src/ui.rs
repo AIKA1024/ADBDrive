@@ -134,23 +134,48 @@ impl AdbDriveApp {
     // ===== 顶栏 + 设置 =====
 
     fn draw_header(&mut self, ui: &mut Ui<'_>) {
+        // 自定义标题栏（对齐 C# 原版）：34px 高、#17181B 底、底部 1px 分隔线。
+        // 空白处可拖动/双击最大化/右键系统菜单（drag_window），右侧自绘设置与三个窗口按钮。
+        let icon = self.app_icon.clone();
         ui.column().w_fill().bg(Color::hex(C_HEADER_BG)).children(|ui| {
-            ui.row().w_fill().h(38.).px(14.).items_center().gap(8.).children(|ui| {
-                ui.icon(IconName::HardDrive).size(15.).text_color(Color::hex(0xC6CBD3));
-                ui.text("ADBDrive").text_size(12.5).font_semibold().text_color(Color::hex(0xC6CBD3));
-                ui.text("|").text_size(11.).text_color(Color::hex(0x33363C));
-                ui.text(i18n::t("titlebar.subtitle")).text_size(11.5).text_color(Color::hex(C_MUTED));
+            ui.row().w_fill().h(34.).drag_window().children(|ui| {
+                ui.row().h_fill().items_center().gap(9.).pl(13.).children(|ui| {
+                    if let Some(bitmap) = &icon {
+                        ui.image(bitmap).size(16., 16.);
+                    } else {
+                        ui.icon(IconName::HardDrive)
+                            .size(15.)
+                            .text_color(Color::hex(0xC6CBD3));
+                    }
+                    ui.text("ADBDrive")
+                        .text_size(12.)
+                        .font_semibold()
+                        .text_color(Color::hex(0xC6CBD3));
+                    ui.container(Style::row().w(1.).h(11.).bg(Color::hex(0x33363C)).ml(2.).mr(2.))
+                        .children(|_| {});
+                    ui.text(i18n::t("titlebar.subtitle"))
+                        .text_size(11.5)
+                        .text_color(Color::hex(0x6E747D));
+                });
                 ui.spacer();
 
-                let settings_btn = ui
-                    .button("")
-                    .icon(IconName::Settings)
-                    .ghost()
-                    .small()
-                    .icon_only()
-                    .tooltip(i18n::t("caption.settings"))
-                    .response();
+                let settings_btn = caption_button(ui, IconName::Settings, false);
                 self.draw_settings_popover(ui, &settings_btn);
+                if caption_button(ui, IconName::Minus, false).clicked() {
+                    ui.minimize_window();
+                }
+                let maximized = ui.window_maximized();
+                let max_icon = if maximized {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                };
+                if caption_button(ui, max_icon, false).clicked() {
+                    ui.set_window_maximized(!maximized);
+                }
+                if caption_button(ui, IconName::Close, true).clicked() {
+                    ui.request_close();
+                }
             });
             ui.container(Style::row().w_fill().h(1.).bg(Color::hex(0x26282D))).children(|_| {});
         });
@@ -1291,3 +1316,30 @@ fn full_line(entry: &LogEntry) -> String {
     )
 }
 
+
+/// 标题栏右侧 46×34 的图标按钮（设置/最小化/最大化/关闭），带 hover / 按下高亮。
+/// 关闭按钮 hover 变红，对齐原版 C# 自定义标题栏的样式。
+fn caption_button(ui: &mut Ui<'_>, icon: IconName, close: bool) -> cpui::Response {
+    let hover = if close {
+        Color::hex(0xC42B1C)
+    } else {
+        Color::hex(0xFFFFFF).alpha(0.12)
+    };
+    let active = if close {
+        Color::hex(0xB0241A)
+    } else {
+        Color::hex(0xFFFFFF).alpha(0.08)
+    };
+    let ((), response) = ui
+        .row()
+        .w(46.)
+        .h(34.)
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(active))
+        .children_with_response(|ui| {
+            ui.icon(icon).size(12.).text_color(Color::hex(0xD3D6DB));
+        });
+    response
+}

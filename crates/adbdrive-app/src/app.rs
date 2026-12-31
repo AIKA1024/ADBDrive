@@ -10,7 +10,7 @@ use adbdrive_core::config::{CloseAction, DeviceConfig};
 use adbdrive_core::i18n::{self, AppLanguage};
 use adbdrive_core::log::{LogEntry, LogLevel};
 use adbdrive_core::session::{DeviceSession, SessionState};
-use cpui::{App, AppControl, Ui, Waker, Window};
+use cpui::{App, AppControl, Bitmap, Ui, Waker, Window};
 
 use crate::host::{Host, UiEvent};
 use crate::win;
@@ -158,6 +158,7 @@ pub struct AdbDriveApp {
     pub dokan_missing: bool,
     pub waker: Option<Waker>,
     pub pending_copy: Option<String>,
+    pub app_icon: Option<Bitmap>,
 }
 
 impl AdbDriveApp {
@@ -218,6 +219,7 @@ impl AdbDriveApp {
             dokan_missing,
             waker: None,
             pending_copy: None,
+            app_icon: Bitmap::from_png(include_bytes!("../assets/app-256.png")).ok(),
         }
     }
 
