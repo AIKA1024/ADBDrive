@@ -42,13 +42,39 @@ pub struct Discovered {
     pub saved: bool,
 }
 
+/// 文本选区端点：日志条目 id + 该行显示文本内的字节偏移。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogPos {
+    pub id: u64,
+    pub offset: usize,
+}
+
+/// 日志区的拖选选区（Winc 风格：anchor 是起点，head 是光标端）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogSelection {
+    pub anchor: LogPos,
+    pub head: LogPos,
+}
+
+/// 自绘日志区的一行：`text` 是显示文本（`HH:MM:SS LVL message`），
+/// `time_end` / `level_start..level_end` 标出着色区间（字节偏移）。
+pub struct LogPaintRow {
+    pub id: u64,
+    pub level: LogLevel,
+    pub text: String,
+    pub time_end: usize,
+    pub level_start: usize,
+    pub level_end: usize,
+}
+
 pub struct LogUi {
     pub buffer: VecDeque<(u64, LogEntry)>,
     pub next_id: u64,
     pub search: String,
     pub level: usize,
     pub visible: bool,
-    pub selected: HashSet<u64>,
+    pub selection: Option<LogSelection>,
+    pub dragging: bool,
     pub copy_hint: Option<(String, Instant)>,
 }
 
@@ -60,7 +86,8 @@ impl Default for LogUi {
             search: String::new(),
             level: 0,
             visible: true,
-            selected: HashSet::new(),
+            selection: None,
+            dragging: false,
             copy_hint: None,
         }
     }
@@ -159,6 +186,10 @@ pub struct AdbDriveApp {
     pub waker: Option<Waker>,
     pub pending_copy: Option<String>,
     pub app_icon: Option<Bitmap>,
+    /// 自绘日志区的当前帧行快照与等宽字体度量（paint 里更新、ui 里用于命中）。
+    pub log_paint_rows: Vec<LogPaintRow>,
+    pub log_cell_w: f32,
+    pub log_viewport: cpui::Rect,
 }
 
 impl AdbDriveApp {
@@ -223,6 +254,9 @@ impl AdbDriveApp {
             waker: None,
             pending_copy: None,
             app_icon: Bitmap::from_png(include_bytes!("../assets/app-256.png")).ok(),
+            log_paint_rows: Vec::new(),
+            log_cell_w: 6.6,
+            log_viewport: cpui::Rect::new(0.0, 0.0, 0.0, 0.0),
         }
     }
 
@@ -259,10 +293,7 @@ impl AdbDriveApp {
         self.log.next_id += 1;
         self.log.buffer.push_back((id, entry));
         while self.log.buffer.len() > MAX_LOG_BUFFER {
-            let removed = self.log.buffer.pop_front();
-            if let Some((old_id, _)) = removed {
-                self.log.selected.remove(&old_id);
-            }
+            self.log.buffer.pop_front();
         }
     }
 
@@ -571,15 +602,6 @@ impl AdbDriveApp {
         }
     }
 
-    pub fn copy_text(&mut self, text: String, lines: usize) {
-        // 复制走 cpui 的剪贴板（下一帧 ui 上调用 copy_text 也行，这里借用 UI 不方便，存起来）。
-        self.pending_copy = Some(text);
-        self.log.copy_hint = Some((
-            i18n::count("logs.copied", lines as i64),
-            Instant::now(),
-        ));
-    }
-
     pub fn pending_copy_text(&mut self) -> Option<String> {
         self.pending_copy.take()
     }
@@ -624,6 +646,12 @@ impl App for AdbDriveApp {
             self.want_wake = false;
             ui.request_repaint();
             ui.waker().wake();
+        }
+    }
+
+    fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+        if tag == crate::ui::LOG_PAINT_TAG {
+            self.paint_log(frame, rect);
         }
     }
 

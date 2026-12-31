@@ -6,11 +6,15 @@ use adbdrive_core::i18n;
 use adbdrive_core::log::{LogEntry, LogLevel};
 use adbdrive_core::mount::DriveLetters;
 use adbdrive_core::session::{DeviceSession, SessionState};
-use cpui::{Align, Color, IconName, Scrollbar, Style, Ui};
+use cpui::{
+    Align, Color, CursorIcon, Font, Frame, IconName, Key, Rect, Scrollbar, Shortcut, Sizing, Style,
+    TextDirection, Ui,
+};
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use crate::app::{AdbDriveApp, Banner, DeviceUi};
+use crate::app::{AdbDriveApp, Banner, DeviceUi, LogPaintRow, LogPos, LogSelection};
 
 const C_HEADER_BG: u32 = 0x17181B;
 const C_GOOD: u32 = 0x4ADE80;
@@ -23,7 +27,11 @@ const C_LOG_TEXT: u32 = 0xC3C8D0;
 const C_BANNER_BG: u32 = 0x33280F;
 const C_BANNER_BORDER: u32 = 0x6B5518;
 const C_BANNER_TEXT: u32 = 0xF0D08A;
-const C_SELECTED: u32 = 0x2B3A4D;
+const C_SELECTED: u32 = 0x3D6FA8;
+/// 自绘日志区的 custom_area tag。
+pub const LOG_PAINT_TAG: u32 = 0x10;
+const LOG_ROW_H: f32 = 19.0;
+const LOG_TEXT_PAD: f32 = 4.0;
 
 fn status_color(state: SessionState) -> Color {
     match state {
@@ -1067,7 +1075,18 @@ impl AdbDriveApp {
 
     fn draw_logs(&mut self, ui: &mut Ui<'_>) {
         let rows = self.log.visible_rows();
-        let selected_count = self.log.selected.len();
+        self.log_paint_rows = build_log_paint_rows(&rows);
+        // 选区锚定的日志被过滤掉 / 被环形缓冲淘汰后失效。
+        if let Some(sel) = self.log.selection {
+            let exists = |id: u64| self.log_paint_rows.iter().any(|r| r.id == id);
+            if !exists(sel.anchor.id) || !exists(sel.head.id) {
+                self.log.selection = None;
+                self.log.dragging = false;
+            }
+        }
+        let selected_text = self.log_selected_text();
+        let has_selection = selected_text.as_ref().is_some_and(|(t, _)| !t.is_empty());
+        let selected_lines = selected_text.as_ref().map(|(_, n)| *n).unwrap_or(0);
         let search_empty = self.log.search.trim().is_empty();
 
         let count_text = if search_empty {
@@ -1085,7 +1104,6 @@ impl AdbDriveApp {
         let mut want_copy_all = false;
         let mut want_copy_selected = false;
         let mut want_level: Option<usize> = None;
-        let mut clicked_row: Option<u64> = None;
         let mut clear_search = false;
 
         let hint = self
@@ -1102,10 +1120,10 @@ impl AdbDriveApp {
             (3, i18n::t("logs.level.error")),
         ];
         let t = ui.theme();
-        let copy_selected_label = if selected_count == 1 {
+        let copy_selected_label = if selected_lines <= 1 {
             i18n::t("logs.copySelected.one")
         } else {
-            i18n::f("logs.copySelected", &[selected_count.to_string()])
+            i18n::f("logs.copySelected", &[selected_lines.to_string()])
         };
 
         ui.container(Style::row().w_fill().px(22.).pb(0.))
@@ -1149,7 +1167,7 @@ impl AdbDriveApp {
                         if let Some(hint) = &hint {
                             ui.text(hint).text_sm().text_color(Color::hex(C_GOOD));
                         }
-                        if selected_count > 0
+                        if has_selection
                             && ui.button(&copy_selected_label).ghost().small().clicked()
                         {
                             want_copy_selected = true;
@@ -1188,44 +1206,30 @@ impl AdbDriveApp {
                                         ui.text(i18n::t("logs.noMatch")).text_sm().muted();
                                     });
                             } else {
-                                let selected = self.log.selected.clone();
-                                ui.list(rows.len())
-                                    .row_height(19.)
-                                    .fill()
+                                let total_h =
+                                    (rows.len() as f32 * LOG_ROW_H).max(LOG_ROW_H);
+                                let mut area_resp = None;
+                                let ((), scroll_resp) = ui
+                                    .scroll()
+                                    .w_fill()
+                                    .h_fill()
                                     .stick_to_end()
                                     .scrollbar(Scrollbar::Hover)
-                                    .show(|ui, i| {
-                                        let (id, entry) = &rows[i];
-                                        let is_selected = selected.contains(id);
-                                        let time = entry.timestamp.format("%H:%M:%S").to_string();
-                                        let ((), resp) = ui
-                                            .row()
-                                            .w_fill()
-                                            .h(19.)
-                                            .items_center()
-                                            .gap(8.)
-                                            .px(4.)
-                                            .rounded(3.)
-                                            .when(is_selected, |s| s.bg(Color::hex(C_SELECTED)))
-                                            .children_with_response(|ui| {
-                                                ui.text(time)
-                                                    .mono()
-                                                    .text_size(11.)
-                                                    .text_color(Color::hex(0x7C838D));
-                                                ui.text(entry.level.short())
-                                                    .mono()
-                                                    .text_size(11.)
-                                                    .text_color(level_color(entry.level));
-                                                ui.text(&entry.message)
-                                                    .mono()
-                                                    .text_size(11.)
-                                                    .text_color(Color::hex(C_LOG_TEXT))
-                                                    .truncate();
-                                            });
-                                        if resp.clicked() {
-                                            clicked_row = Some(*id);
-                                        }
+                                    .children_with_response(|ui| {
+                                        area_resp = Some(
+                                            ui.custom_area(LOG_PAINT_TAG, Sizing::FILL, total_h)
+                                                .opaque()
+                                                .focusable()
+                                                .keys(&[Key::Escape])
+                                                .track_pointer()
+                                                .response(),
+                                        );
                                     });
+                                self.log_viewport =
+                                    ui.scroll_viewport(&scroll_resp).unwrap_or_default();
+                                if let Some(area) = area_resp {
+                                    self.handle_log_input(ui, &area, &scroll_resp);
+                                }
                             }
                         });
                     }
@@ -1238,17 +1242,13 @@ impl AdbDriveApp {
         if clear_search {
             self.log.search.clear();
         }
-        if let Some(id) = clicked_row {
-            if !self.log.selected.remove(&id) {
-                self.log.selected.insert(id);
-            }
-        }
         if want_toggle {
             self.log.visible = !self.log.visible;
         }
         if want_clear {
             self.log.buffer.clear();
-            self.log.selected.clear();
+            self.log.selection = None;
+            self.log.dragging = false;
             self.log.search.clear();
         }
         if want_open_dir {
@@ -1258,14 +1258,17 @@ impl AdbDriveApp {
         }
         if want_copy_all {
             let lines: Vec<String> = rows.iter().map(|(_, e)| full_line(e)).collect();
-            self.copy_text(lines.join("\r\n"), lines.len());
-        } else if want_copy_selected && selected_count > 0 {
-            let lines: Vec<String> = rows
-                .iter()
-                .filter(|(id, _)| self.log.selected.contains(id))
-                .map(|(_, e)| full_line(e))
-                .collect();
-            self.copy_text(lines.join("\r\n"), lines.len());
+            self.log.copy_hint = Some((
+                i18n::count("logs.copied", lines.len() as i64),
+                Instant::now(),
+            ));
+            self.pending_copy = Some(lines.join("\r\n"));
+        } else if want_copy_selected && has_selection {
+            if let Some((text, lines)) = &selected_text {
+                self.pending_copy = Some(text.clone());
+                self.log.copy_hint =
+                    Some((i18n::count("logs.copied", *lines as i64), Instant::now()));
+            }
         }
 
         // 复制提示 2 秒后消失
@@ -1274,6 +1277,251 @@ impl AdbDriveApp {
                 ui.request_repaint_after(std::time::Duration::from_millis(250));
             } else {
                 self.log.copy_hint = None;
+            }
+        }
+    }
+
+    /// 选区按阅读顺序排出：（起始行下标，起始字节偏移，结束行下标，结束字节偏移）。
+    fn log_selection_ordered(&self) -> Option<(usize, usize, usize, usize)> {
+        let sel = self.log.selection?;
+        let a = self.log_paint_rows.iter().position(|r| r.id == sel.anchor.id)?;
+        let b = self.log_paint_rows.iter().position(|r| r.id == sel.head.id)?;
+        let anchor_off = clamp_char_boundary(&self.log_paint_rows[a].text, sel.anchor.offset);
+        let head_off = clamp_char_boundary(&self.log_paint_rows[b].text, sel.head.offset);
+        if a < b || (a == b && anchor_off <= head_off) {
+            Some((a, anchor_off, b, head_off))
+        } else {
+            Some((b, head_off, a, anchor_off))
+        }
+    }
+
+    /// 当前拖选选中的文本（按行用 CRLF 连接）与行数。
+    fn log_selected_text(&self) -> Option<(String, usize)> {
+        let (sr, so, er, eo) = self.log_selection_ordered()?;
+        let mut lines = Vec::with_capacity(er.saturating_sub(sr) + 1);
+        for i in sr..=er {
+            let text = &self.log_paint_rows[i].text;
+            let from = if i == sr { so } else { 0 };
+            let to = if i == er { eo } else { text.len() };
+            let (from, to) = (from.min(text.len()), to.min(text.len()));
+            if from <= to {
+                lines.push(text[from..to].to_string());
+            }
+        }
+        let count = lines.len();
+        let joined = lines.join("\r\n");
+        Some((joined, count))
+    }
+
+    /// 指针窗口坐标 → 日志行内字符偏移（等宽字体按 cell 估算，宽字符按 2 格）。
+    fn log_hit(&self, area_rect: Rect, px: f32, py: f32) -> Option<LogPos> {
+        let len = self.log_paint_rows.len();
+        if len == 0 {
+            return None;
+        }
+        let row_f = ((py - area_rect.y) / LOG_ROW_H).floor();
+        let row = (row_f.max(0.0) as usize).min(len - 1);
+        let local_x = px - (area_rect.x + LOG_TEXT_PAD);
+        let item = &self.log_paint_rows[row];
+        let offset = index_at_x(&item.text, local_x, self.log_cell_w);
+        Some(LogPos {
+            id: item.id,
+            offset,
+        })
+    }
+
+    fn handle_log_input(
+        &mut self,
+        ui: &mut Ui<'_>,
+        area: &cpui::Response,
+        scroll: &cpui::Response,
+    ) {
+        if self.log_paint_rows.is_empty() {
+            self.log.dragging = false;
+            return;
+        }
+        if area.hovered() {
+            ui.set_cursor(CursorIcon::Text);
+        }
+        let area_rect = area.rect();
+        let pointer = ui.input().pointer;
+
+        if area.pressed() {
+            if let Some((px, py)) = pointer {
+                if let Some(hit) = self.log_hit(area_rect, px, py) {
+                    if !self.log.dragging {
+                        self.log.dragging = true;
+                        let shift = ui.input().shift;
+                        match (shift, self.log.selection) {
+                            (true, Some(sel)) => {
+                                self.log.selection = Some(LogSelection {
+                                    anchor: sel.anchor,
+                                    head: hit,
+                                });
+                            }
+                            _ => {
+                                self.log.selection = Some(LogSelection {
+                                    anchor: hit,
+                                    head: hit,
+                                });
+                            }
+                        }
+                    } else if let Some(sel) = &mut self.log.selection {
+                        sel.head = hit;
+                    }
+                }
+                // 拖到可视区上下边缘时自动滚动。
+                if self.log.dragging {
+                    if let Some(vp) = ui.scroll_viewport(scroll) {
+                        if vp.h > 0.0 && (py < vp.y + 8.0 || py > vp.bottom() - 8.0) {
+                            let off = ui.scroll_offset(scroll);
+                            let delta = if py < vp.y + 8.0 { -LOG_ROW_H } else { LOG_ROW_H };
+                            ui.set_scroll_offset(scroll, (off + delta).max(0.0));
+                            ui.request_repaint_after(std::time::Duration::from_millis(30));
+                        }
+                    }
+                }
+            }
+        } else {
+            self.log.dragging = false;
+        }
+
+        // 双击选词，三击选中整行（在松开那一帧判定）。
+        if area.clicked() && area.clicks() >= 2 {
+            if let Some((px, py)) = pointer {
+                if let Some(hit) = self.log_hit(area_rect, px, py) {
+                    if let Some(row) = self.log_paint_rows.iter().find(|r| r.id == hit.id) {
+                        let (start, end) = if area.clicks() >= 3 {
+                            (0, row.text.len())
+                        } else {
+                            word_range(&row.text, hit.offset)
+                        };
+                        if end > start {
+                            self.log.selection = Some(LogSelection {
+                                anchor: LogPos {
+                                    id: hit.id,
+                                    offset: start,
+                                },
+                                head: LogPos {
+                                    id: hit.id,
+                                    offset: end,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if area.focused() {
+            if ui.shortcut_pressed(Shortcut::command('c')) {
+                self.copy_log_selection(ui);
+            }
+            if ui.key_pressed_on(area, Key::Escape) {
+                self.log.selection = None;
+                self.log.dragging = false;
+            }
+        }
+    }
+
+    fn copy_log_selection(&mut self, ui: &mut Ui<'_>) {
+        if let Some((text, lines)) = self.log_selected_text() {
+            if !text.is_empty() {
+                ui.copy_text(&text);
+                self.log.copy_hint = Some((
+                    i18n::count("logs.copied", lines as i64),
+                    Instant::now(),
+                ));
+                ui.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+
+    /// 用 cpui_render::Frame 自绘日志区（Winc 编辑器同款思路）：
+    /// 只绘制当前滚动可见的行，每个色段用 text_in 画，选区按字节偏移画高亮。
+    pub fn paint_log(&mut self, frame: &mut Frame<'_>, rect: Rect) {
+        let font = Font::mono(11.0);
+        let metrics = frame.metrics(font);
+        self.log_cell_w = metrics.cell.max(1.0);
+        let bg = Color::hex(C_LOG_BG);
+        frame.rect(rect, bg);
+        let rows_len = self.log_paint_rows.len();
+        if rows_len == 0 {
+            return;
+        }
+        let vp = self.log_viewport;
+        let clip = if vp.w > 0.0 && vp.h > 0.0 {
+            rect.intersect(vp)
+        } else {
+            rect
+        };
+        if clip.w <= 0.0 || clip.h <= 0.0 {
+            return;
+        }
+        let time_color = Color::hex(0x7C838D);
+        let text_color = Color::hex(C_LOG_TEXT);
+        let selection_color = Color::hex(C_SELECTED).alpha(0.55);
+        let text_x = rect.x + LOG_TEXT_PAD;
+        let baseline_offset = ((LOG_ROW_H - (metrics.ascent + metrics.descent)) / 2.0
+            + metrics.ascent)
+            .max(0.0);
+        let sel = self.log_selection_ordered();
+        let first = (((clip.y - rect.y) / LOG_ROW_H).floor().max(0.0) as usize).min(rows_len);
+        let last = ((((clip.bottom() - rect.y) / LOG_ROW_H).ceil().max(0.0) as usize) + 1)
+            .min(rows_len);
+        for i in first..last {
+            let row = &self.log_paint_rows[i];
+            let row_y = rect.y + i as f32 * LOG_ROW_H;
+            let baseline_y = row_y + baseline_offset;
+            let text = row.text.as_str();
+            if let Some((sr, so, er, eo)) = sel {
+                if i >= sr && i <= er {
+                    let from = if i == sr { so.min(text.len()) } else { 0 };
+                    let to = if i == er { eo.min(text.len()) } else { text.len() };
+                    if to > from {
+                        let xs = text_x + frame.caret_x(font, text, TextDirection::Ltr, from);
+                        let xe = text_x + frame.caret_x(font, text, TextDirection::Ltr, to);
+                        let highlight =
+                            Rect::new(xs, row_y, (xe - xs).max(1.0), LOG_ROW_H).intersect(clip);
+                        if highlight.w > 0.0 && highlight.h > 0.0 {
+                            frame.rect(highlight, selection_color);
+                        }
+                    }
+                }
+            }
+            // text_in 从传入的 x 开始画该子区间，所以每段都要加上它在整行里的前缀宽度。
+            if row.time_end <= text.len() {
+                frame.text_in(
+                    font,
+                    (text_x, baseline_y),
+                    text,
+                    0..row.time_end,
+                    time_color,
+                    clip,
+                );
+            }
+            if row.level_end <= text.len() && row.level_end > row.level_start {
+                let lx = text_x + frame.caret_x(font, text, TextDirection::Ltr, row.level_start);
+                frame.text_in(
+                    font,
+                    (lx, baseline_y),
+                    text,
+                    row.level_start..row.level_end,
+                    level_color(row.level),
+                    clip,
+                );
+            }
+            let msg_start = row.level_end + 1;
+            if msg_start <= text.len() {
+                let mx = text_x + frame.caret_x(font, text, TextDirection::Ltr, msg_start);
+                frame.text_in(
+                    font,
+                    (mx, baseline_y),
+                    text,
+                    msg_start..text.len(),
+                    text_color,
+                    clip,
+                );
             }
         }
     }
@@ -1342,4 +1590,91 @@ fn caption_button(ui: &mut Ui<'_>, icon: IconName, close: bool) -> cpui::Respons
             ui.icon(icon).size(12.).text_color(Color::hex(0xD3D6DB));
         });
     response
+}
+
+fn build_log_paint_rows(rows: &[(u64, LogEntry)]) -> Vec<LogPaintRow> {
+    rows.iter()
+        .map(|(id, entry)| {
+            let time = entry.timestamp.format("%H:%M:%S").to_string();
+            let level = entry.level.short();
+            let time_end = time.len();
+            let level_start = time_end + 1;
+            let level_end = level_start + level.len();
+            let text = format!("{time} {level} {}", entry.message);
+            LogPaintRow {
+                id: *id,
+                level: entry.level,
+                text,
+                time_end,
+                level_start,
+                level_end,
+            }
+        })
+        .collect()
+}
+
+fn clamp_char_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+/// 鼠标 x 坐标 → 行内字节偏移（等宽字体：ASCII 按 1 格，宽字符按 2 格）。
+fn index_at_x(text: &str, x: f32, cell_w: f32) -> usize {
+    if x <= 0.0 {
+        return 0;
+    }
+    let cell = cell_w.max(1.0);
+    let mut cur = 0.0;
+    for (i, ch) in text.char_indices() {
+        let w = if ch.is_ascii() { cell } else { cell * 2.0 };
+        if x < cur + w * 0.5 {
+            return i;
+        }
+        cur += w;
+    }
+    text.len()
+}
+
+/// 双击选词：字母数字 / `_` / `-` / `.` / `/` / `:` 连成一段；点在空白上时不选中。
+fn word_range(text: &str, offset: usize) -> (usize, usize) {
+    let is_word = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':');
+    let offset = clamp_char_boundary(text, offset);
+    let mut start = offset;
+    let mut end = offset;
+    if start < text.len() {
+        let ch = text[start..].chars().next().unwrap_or(' ');
+        if !is_word(ch) {
+            if start == 0 {
+                return (start, end);
+            }
+            let prev = text[..start].chars().next_back().unwrap_or(' ');
+            if !is_word(prev) {
+                return (start, end);
+            }
+        }
+    }
+    if start > 0 && start == text.len() {
+        let prev = text[..start].chars().next_back().unwrap_or(' ');
+        if !is_word(prev) {
+            return (start, end);
+        }
+    }
+    while start > 0 {
+        let ch = text[..start].chars().next_back().unwrap_or(' ');
+        if !is_word(ch) {
+            break;
+        }
+        start -= ch.len_utf8();
+    }
+    while end < text.len() {
+        let ch = text[end..].chars().next().unwrap_or(' ');
+        if !is_word(ch) {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    (start, end)
 }
