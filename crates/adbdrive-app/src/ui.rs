@@ -1638,43 +1638,83 @@ fn index_at_x(text: &str, x: f32, cell_w: f32) -> usize {
     text.len()
 }
 
-/// 双击选词：字母数字 / `_` / `-` / `.` / `/` / `:` 连成一段；点在空白上时不选中。
+/// 双击选词：字母数字 / `_` / `-` / `.` / `/` / `:` 连成一段；点在非词字符上不选中。
 fn word_range(text: &str, offset: usize) -> (usize, usize) {
     let is_word = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':');
     let offset = clamp_char_boundary(text, offset);
+    let probe = if offset < text.len() {
+        text[offset..].chars().next()
+    } else {
+        text[..offset].chars().next_back()
+    };
+    let Some(ch) = probe else {
+        return (offset, offset);
+    };
+    if !is_word(ch) {
+        return (offset, offset);
+    }
     let mut start = offset;
     let mut end = offset;
-    if start < text.len() {
-        let ch = text[start..].chars().next().unwrap_or(' ');
-        if !is_word(ch) {
-            if start == 0 {
-                return (start, end);
-            }
-            let prev = text[..start].chars().next_back().unwrap_or(' ');
-            if !is_word(prev) {
-                return (start, end);
-            }
-        }
-    }
-    if start > 0 && start == text.len() {
+    while start > 0 {
         let prev = text[..start].chars().next_back().unwrap_or(' ');
         if !is_word(prev) {
-            return (start, end);
-        }
-    }
-    while start > 0 {
-        let ch = text[..start].chars().next_back().unwrap_or(' ');
-        if !is_word(ch) {
             break;
         }
-        start -= ch.len_utf8();
+        start -= prev.len_utf8();
     }
     while end < text.len() {
-        let ch = text[end..].chars().next().unwrap_or(' ');
-        if !is_word(ch) {
+        let next = text[end..].chars().next().unwrap_or(' ');
+        if !is_word(next) {
             break;
         }
-        end += ch.len_utf8();
+        end += next.len_utf8();
     }
     (start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_char_boundary, index_at_x, word_range};
+
+    #[test]
+    fn index_at_x_maps_cells_and_wide_chars() {
+        let text = "17:59:48 INF 启动";
+        let cell = 6.0;
+        assert_eq!(index_at_x("", 10.0, cell), 0);
+        assert_eq!(index_at_x("abc", -3.0, cell), 0);
+        assert_eq!(index_at_x("abc", 0.1, cell), 0);
+        assert_eq!(index_at_x("abc", 2.9, cell), 0); // 第一格中点之前
+        assert_eq!(index_at_x("abc", 3.1, cell), 1);
+        assert_eq!(index_at_x("abc", 100.0, cell), 3);
+        // 「启」占两格：前面 "17:59:48 INF " 共 13 个 ASCII 字符
+        let before = "17:59:48 INF ".len();
+        let x_after_ascii = 13.0 * cell;
+        assert_eq!(index_at_x(text, x_after_ascii + cell * 0.9, cell), before);
+        assert_eq!(index_at_x(text, x_after_ascii + cell * 1.1, cell), before + "启".len());
+    }
+
+    #[test]
+    fn word_range_selects_tokens_and_keeps_boundaries() {
+        let text = "17:59:48 INF 0f4cba17 => Connecting: 正在连接…";
+        let off = text.find("0f4cba17").unwrap() + 3;
+        assert_eq!(word_range(text, off), (text.find("0f4cba17").unwrap(), text.find("0f4cba17").unwrap() + 8));
+        // 空白上双击不选中任何字符
+        let space = text.find(" =>").unwrap();
+        assert_eq!(word_range(text, space), (space, space));
+        // 词内靠后位置也能向前取整词
+        let end = text.find("Connecting:").unwrap() + "Connecting:".len();
+        assert_eq!(word_range(text, end - 1), (text.find("Connecting:").unwrap(), end));
+    }
+
+    #[test]
+    fn clamp_char_boundary_never_splits_utf8() {
+        let text = "启动失败";
+        let mut off = 2; // 落在「启」的 3 字节中间
+        off = clamp_char_boundary(text, off);
+        assert!(text.is_char_boundary(off));
+        assert_eq!(off, 0);
+        assert_eq!(clamp_char_boundary(text, 3), 3);
+        assert_eq!(clamp_char_boundary(text, 100), text.len());
+        assert_eq!(clamp_char_boundary("abc", 2), 2);
+    }
 }
