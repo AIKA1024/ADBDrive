@@ -300,8 +300,6 @@ const ZH: &[(&str, &str)] = &[
     ("logs.searchCount", "命中 {0} / 共 {1} 条"),
     ("logs.noMatch", "没有匹配的日志"),
     ("logs.copyAll", "复制全部"),
-    ("logs.copySelected", "复制所选（{0} 行）"),
-    ("logs.copySelected.one", "复制所选（1 行）"),
     ("logs.copied", "已复制 {0} 行"),
     ("logs.copied.one", "已复制 1 行"),
     // ===== 盘符 =====
@@ -474,8 +472,6 @@ const EN: &[(&str, &str)] = &[
     ("logs.searchCount", "{0} of {1} matching"),
     ("logs.noMatch", "No matching entries"),
     ("logs.copyAll", "Copy all"),
-    ("logs.copySelected", "Copy {0} selected rows"),
-    ("logs.copySelected.one", "Copy 1 selected row"),
     ("logs.copied", "Copied {0} lines"),
     ("logs.copied.one", "Copied 1 line"),
     ("drive.auto", "Auto"),

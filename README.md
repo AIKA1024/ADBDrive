@@ -174,7 +174,7 @@ cargo run -p adbdrive-selftest -- 0f4cba17 /sdcard --ls /data/misc
 - 主题关掉了 `MotionEffect::Popup`（菜单/弹层瞬间开关）：CPUI 0.4.3 的菜单淡出帧会把面板内容从命中表移除，子菜单（如「挂载根」）按上一帧行矩形定位时读到 `(0,0)`，会闪到窗口左上角；去掉弹层淡入淡出可彻底避开。其他动效保留。
 
 - 自定义标题栏：去掉系统标题栏（`Options::decorations(false)`），用 CPUI 的 `drag_window` 容器 + 自绘按钮复刻原版 34px 标题栏（应用图标、标题/副标题、右侧设置齿轮与最小化/最大化/关闭，关闭按钮 hover 变红、双击标题栏最大化、右键标题栏系统菜单），其余布局与配色沿用原版深色风格。
-- 日志面板：按走 Winc 编辑器的思路用 `Ui::custom_area` + `App::paint`（`cpui_render::Frame`）自绘——只画可见行、时间/级别/消息分色，选区用 `(日志 id, 字节偏移)` 的 anchor/head 两端点实现**跨行拖选**、双击选词、三击选行、Shift 扩选、拖到上下边缘自动滚动，Ctrl+C 或「复制所选」复制、Esc 取消；保留级别过滤、关键字搜索、自动滚到末尾。
+- 日志面板：按走 Winc 编辑器的思路用 `Ui::custom_area` + `App::paint`（`cpui_render::Frame`）自绘——只画可见行、时间/级别/消息分色，选区用 `(日志 id, 字节偏移)` 的 anchor/head 两端点实现**跨行拖选**、双击选词、三击选行、Shift 扩选、拖到上下边缘自动滚动，Ctrl+C 复制、Esc 取消；保留级别过滤、关键字搜索、自动滚到末尾。
 - 托盘图标直接内嵌 `assets/app.ico`；托盘菜单文字在每次弹出时按当前语言取值，语言切换后立即生效。
 - 语言机制为自带的轻量词表（`crates/adbdrive-core/src/i18n.rs`），中英两表 key 与原版一一对应，并新增了 4 个提示词条。
 

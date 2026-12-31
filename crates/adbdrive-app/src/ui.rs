@@ -1084,9 +1084,6 @@ impl AdbDriveApp {
                 self.log.dragging = false;
             }
         }
-        let selected_text = self.log_selected_text();
-        let has_selection = selected_text.as_ref().is_some_and(|(t, _)| !t.is_empty());
-        let selected_lines = selected_text.as_ref().map(|(_, n)| *n).unwrap_or(0);
         let search_empty = self.log.search.trim().is_empty();
 
         let count_text = if search_empty {
@@ -1102,7 +1099,6 @@ impl AdbDriveApp {
         let mut want_clear = false;
         let mut want_open_dir = false;
         let mut want_copy_all = false;
-        let mut want_copy_selected = false;
         let mut want_level: Option<usize> = None;
         let mut clear_search = false;
 
@@ -1120,11 +1116,6 @@ impl AdbDriveApp {
             (3, i18n::t("logs.level.error")),
         ];
         let t = ui.theme();
-        let copy_selected_label = if selected_lines <= 1 {
-            i18n::t("logs.copySelected.one")
-        } else {
-            i18n::f("logs.copySelected", &[selected_lines.to_string()])
-        };
 
         ui.container(Style::row().w_fill().px(22.).pb(0.))
             .children(|ui| {
@@ -1166,11 +1157,6 @@ impl AdbDriveApp {
                         ui.spacer();
                         if let Some(hint) = &hint {
                             ui.text(hint).text_sm().text_color(Color::hex(C_GOOD));
-                        }
-                        if has_selection
-                            && ui.button(&copy_selected_label).ghost().small().clicked()
-                        {
-                            want_copy_selected = true;
                         }
                         if ui.button(i18n::t("logs.copyAll")).ghost().small().clicked() {
                             want_copy_all = true;
@@ -1263,12 +1249,6 @@ impl AdbDriveApp {
                 Instant::now(),
             ));
             self.pending_copy = Some(lines.join("\r\n"));
-        } else if want_copy_selected && has_selection {
-            if let Some((text, lines)) = &selected_text {
-                self.pending_copy = Some(text.clone());
-                self.log.copy_hint =
-                    Some((i18n::count("logs.copied", *lines as i64), Instant::now()));
-            }
         }
 
         // 复制提示 2 秒后消失
